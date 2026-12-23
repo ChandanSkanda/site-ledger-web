@@ -1,9 +1,18 @@
-// Calls our own backend endpoint (/api/ai), which holds the real Anthropic
-// API key and talks to Claude on the app's behalf. The API key must never
-// be shipped to the browser, which is why this isn't a direct fetch to
-// api.anthropic.com like the Claude.ai artifact prototype used.
+// Calls our own backend endpoint (/api/ai), which holds the Gemini API key
+// and talks to the AI on the app's behalf. The key is never shipped to the
+// browser.
 //
 // See /api/ai.js for the server-side implementation.
+
+import { supabase } from "./supabaseClient";
+
+// The AI endpoints only answer signed-in users: send the Supabase session
+// token so the server can check who's asking.
+export async function authHeaders() {
+  const { data } = await supabase.auth.getSession();
+  const token = data?.session?.access_token;
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
 
 // "Failed to fetch" / "Load failed" = the request never got an answer (Wi-Fi
 // blip, laptop napping, server restarting). Worth a couple of quiet retries.
@@ -15,7 +24,7 @@ export async function askClaude({ text, images = [], useSearch = false }) {
   let res;
   for (let attempt = 0; ; attempt++) {
     try {
-      res = await fetch("/api/ai", { method: "POST", headers: { "Content-Type": "application/json" }, body });
+      res = await fetch("/api/ai", { method: "POST", headers: { "Content-Type": "application/json", ...(await authHeaders()) }, body });
       // Vercel's own timeout / gateway hiccups — also worth one more try.
       if ((res.status === 502 || res.status === 504) && attempt < waits.length) {
         const peek = await res.clone().text().catch(() => "");

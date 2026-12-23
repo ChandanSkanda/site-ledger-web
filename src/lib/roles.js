@@ -23,12 +23,12 @@ export const ROLE_LABELS = Object.fromEntries(ALL_ROLES.map((r) => [r.value, r.l
 // What kind of project this is. Short list on purpose — expand later.
 export const PROJECT_TYPES = ["House construction", "House purchase", "Land purchase", "Other"];
 
-// Which tabs each role can see. "dashboard", "progress", "gallery", and
-// "issues" are available to everyone on a project — the day-to-day,
+// Which tabs each role can see. "dashboard", "progress", "gallery",
+// "issues" and "assistant" (Ask AI) are available to everyone on a project — the day-to-day,
 // non-sensitive screens. Money, permissions, contacts, and documents are
 // limited to owner and builder/site admin. Team and Audit Log are handled
 // separately in App.jsx (owner-only, always).
-const BASE_TABS = ["dashboard", "progress", "gallery", "issues"];
+const BASE_TABS = ["dashboard", "progress", "gallery", "issues", "assistant"];
 const MANAGEMENT_TABS = ["budget", "permissions", "people", "products", "documents"];
 
 export const ROLE_TAB_ACCESS = {

@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 import { loadKey, saveKey } from "./lib/storage";
 import { askClaude as askClaudeApi } from "./lib/ai";
+import { askAgent, debugAgentTool } from "./lib/agent";
 import { ROLE_LABELS, ROLE_TAB_ACCESS, ALL_ROLES } from "./lib/roles";
 import { getActiveProjectId } from "./lib/activeProject";
 import { readWhatsAppExport, groupByDay, listDocuments, cleanDocName, deviceTimeZone, SITE_TIME_ZONE } from "./lib/whatsapp";
@@ -1385,6 +1386,17 @@ function ProgressCard({ entry, onRecheck }) {
       <div className="flex items-center gap-2 flex-wrap mb-1 pr-16">
         <span style={{ fontFamily: "'IBM Plex Mono', monospace", color: C.concrete }} className="text-xs">{entry.date}</span>
         {entry.source === "whatsapp" && <span style={{ color: C.green, border: `1px solid ${C.green}` }} className="text-[10px] font-semibold rounded px-1.5 py-0.5">via WhatsApp</span>}
+        {hasPhotos && photos && (() => {
+          const slot = entry.photoSlots?.includes("end") ? "end" : entry.photoSlots?.includes("start") ? "start" : "extra-0";
+          const data = slot === "extra-0" ? photos.extra?.[0] : photos[slot];
+          return data ? (
+            <button type="button"
+              onClick={() => window.dispatchEvent(new CustomEvent("ledger:ask-photo", { detail: { ref: `progress:${entry.id}:${slot}`, label: `${fmtDay(entry.date)} · ${entry.stage} (${slot === "extra-0" ? "photo" : `${slot} of day`})`, data, mimeType: "image/jpeg" } }))}
+              style={{ color: C.navy }} className="text-[11px] font-semibold inline-flex items-center gap-1 underline">
+              <Sparkles size={11} /> Ask AI about this photo
+            </button>
+          ) : null;
+        })()}
         {entry.flag === "Checking" && (
           <span style={{ color: C.concrete }} className="text-xs inline-flex items-center gap-1"><Loader2 size={12} className="animate-spin" /> AI is reviewing…</span>
         )}
@@ -3592,6 +3604,17 @@ function BudgetTab({ expenses, setExpenses, permissions, meta, setMeta, loan, se
     await saveKey("meta", next);
   };
 
+  // Optional budget per expense category (used by the Budget tab and by Ask AI's "where am I over budget?").
+  const [catDraft, setCatDraft] = useState(meta.categoryBudgets || {});
+  const saveCatBudget = async () => {
+    const clean = Object.fromEntries(Object.entries(catDraft).filter(([, v]) => v !== "" && v !== null && v !== undefined));
+    const next = { ...meta, categoryBudgets: clean };
+    setMeta(next);
+    await saveKey("meta", next);
+  };
+  const spentByCat = {};
+  expenses.forEach((e) => { const c = e.category || "Other"; spentByCat[c] = (spentByCat[c] || 0) + Number(e.amount || 0); });
+
   const spentExpenses = expenses.reduce((s, e) => s + Number(e.amount || 0), 0);
   const spentPermissions = permissions.reduce((s, p) => s + Number(p.cost || 0), 0);
   const total = spentExpenses + spentPermissions;
@@ -3639,6 +3662,40 @@ function BudgetTab({ expenses, setExpenses, permissions, meta, setMeta, loan, se
           <div style={{ fontFamily: "'IBM Plex Mono', monospace", color: allocated - total < 0 ? C.red : C.green }} className="text-xl font-semibold">
             {fmtINR(allocated - total)}
           </div>
+        </div>
+      </div>
+
+      <div style={{ background: C.card, border: `1px solid ${C.line}`, boxShadow: "0 1px 2px rgba(32,36,42,0.05), 0 1px 1px rgba(32,36,42,0.04)" }} className="rounded-lg p-4 mb-6">
+        <h3 style={{ fontFamily: "'Oswald', sans-serif", color: C.ink }} className="uppercase text-sm font-semibold tracking-wide">Budget by category</h3>
+        <p style={{ color: C.concrete }} className="text-xs mb-3">Optional — set a budget for any category to see where you're over. Spent = expenses logged in that category.</p>
+        <div className="space-y-2">
+          {EXPENSE_CATEGORIES.map((cat) => {
+            const budget = Number(catDraft[cat] || 0);
+            const spent = spentByCat[cat] || 0;
+            const pct = budget ? Math.min(100, Math.round((spent / budget) * 100)) : 0;
+            const over = budget && spent > budget;
+            return (
+              <div key={cat} className="grid gap-2 items-center" style={{ gridTemplateColumns: "minmax(110px, 1fr) 130px minmax(120px, 2fr)" }}>
+                <span style={{ color: C.ink }} className="text-sm font-semibold">{cat}</span>
+                <input
+                  style={{ ...inputStyle, padding: "5px 8px", fontSize: 13 }} type="number" min="0" placeholder="Budget ₹"
+                  value={catDraft[cat] ?? ""} onChange={(e) => setCatDraft({ ...catDraft, [cat]: e.target.value })} onBlur={saveCatBudget}
+                  aria-label={`${cat} budget`}
+                />
+                <div>
+                  <div className="text-xs flex justify-between gap-2" style={{ color: over ? C.red : C.concrete }}>
+                    <span>Spent {fmtINR(spent)}</span>
+                    {budget ? <span className="font-semibold">{over ? `Over by ${fmtINR(spent - budget)}` : `${fmtINR(budget - spent)} left`}</span> : null}
+                  </div>
+                  {budget ? (
+                    <div style={{ background: C.paperDark }} className="h-1.5 rounded-full mt-1 overflow-hidden">
+                      <div style={{ width: `${pct}%`, background: over ? C.red : pct > 85 ? C.yellow : C.green }} className="h-full" />
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            );
+          })}
         </div>
       </div>
 
@@ -4655,6 +4712,367 @@ function AuditLogTab() {
 }
 
 /* ---------------------------------------------------------------------- */
+/*  Ask AI — questions answered from the project's own data (api/agent.js) */
+/* ---------------------------------------------------------------------- */
+const ASK_EXAMPLES = [
+  { q: "What's the current status of the project?", tab: "dashboard" },
+  { q: "Where am I over budget?", tab: "budget" },
+  { q: "What issues are still open?", tab: "issues" },
+  { q: "What does this photo show, and does anything look wrong?", tab: "gallery", photo: true },
+];
+const CITE_SPLIT = /(\[(?:entry|issue|expense|permit|doc|milestone|photo):[A-Za-z0-9_:\-.]+\])/g;
+const AGENT_TOOL_LABELS = {
+  get_project_overview: "Project overview", get_budget_summary: "Budget summary", get_recent_entries: "Recent log entries",
+  search_entries: "Searched the daily log", search_expenses: "Searched expenses", get_open_issues: "Open issues",
+  list_photos: "Listed photos", get_photo_details: "Photo details", view_photo: "Looked at a photo", search_documents: "Searched documents",
+};
+
+// Load the image behind a photo ref, in the browser, for thumbnails/previews.
+async function loadPhotoForRef(ref, { gallery = [], expenses = [] } = {}) {
+  const r = String(ref || "").replace(/^photo:/, "");
+  let m = r.match(/^progress:([^:]+):(start|end|extra-(\d+))$/);
+  if (m) {
+    const p = await loadKey(progressPhotoKey(m[1]), null);
+    const data = m[3] !== undefined ? p?.extra?.[Number(m[3])] : p?.[m[2]];
+    return data ? { data, mimeType: "image/jpeg" } : null;
+  }
+  m = r.match(/^gallery:(.+)$/);
+  if (m) { const g = gallery.find((x) => x.id === m[1]); return g?.b64 ? { data: g.b64, mimeType: "image/jpeg" } : null; }
+  m = r.match(/^receipt:([^:]+):(\d+)$/);
+  if (m) {
+    const e = expenses.find((x) => x.id === m[1]);
+    const list = Array.isArray(e?.receipt) ? e.receipt : e?.receipt ? [e.receipt] : [];
+    const f = list[Number(m[2])];
+    return f?.data ? { data: f.data, mimeType: f.mimeType || "image/jpeg" } : null;
+  }
+  return null;
+}
+
+// Plain-text answer → paragraphs/bullets with **bold** and numbered source chips.
+function AgentAnswer({ text, citations, onOpenSource }) {
+  const index = Object.fromEntries(citations.map((c, i) => [c.id, i + 1]));
+  const inline = (line, key) =>
+    line.split(CITE_SPLIT).map((part, i) => {
+      const m = part.match(/^\[(.+)\]$/);
+      if (m && index[m[1]]) {
+        const c = citations[index[m[1]] - 1];
+        return (
+          <button key={`${key}-${i}`} type="button" title={c.label} onClick={() => onOpenSource(c)}
+            style={{ background: C.navy, color: "#fff", fontFamily: "'IBM Plex Mono', monospace" }}
+            className="inline-flex items-center justify-center rounded px-1 mx-0.5 text-[10px] font-semibold align-middle leading-4">
+            {index[m[1]]}
+          </button>
+        );
+      }
+      return part.split(/(\*\*[^*]+\*\*)/g).map((s, j) =>
+        /^\*\*[^*]+\*\*$/.test(s) ? <b key={`${key}-${i}-${j}`}>{s.slice(2, -2)}</b> : <span key={`${key}-${i}-${j}`}>{s}</span>
+      );
+    });
+  const lines = text.split("\n");
+  const out = [];
+  let bullets = [];
+  const flush = () => {
+    if (bullets.length) out.push(<ul key={`ul${out.length}`} className="list-disc pl-5 space-y-1 my-1">{bullets}</ul>);
+    bullets = [];
+  };
+  lines.forEach((raw, i) => {
+    const line = raw.trim();
+    const b = line.match(/^(?:[-*•]|\d+[.)])\s+(.*)$/);
+    if (b) { bullets.push(<li key={i}>{inline(b[1], i)}</li>); return; }
+    flush();
+    if (!line) return;
+    const h = line.match(/^#{1,4}\s+(.*)$/);
+    out.push(h ? <p key={i} className="font-semibold mt-2">{inline(h[1], i)}</p> : <p key={i} className="my-1">{inline(line, i)}</p>);
+  });
+  flush();
+  return <div style={{ color: C.ink }} className="text-sm leading-relaxed">{out}</div>;
+}
+
+function AskTab({ currentUser, progress = [], gallery = [], expenses = [], canSeeTab, initialPhoto }) {
+  const [question, setQuestion] = useState("");
+  const [photo, setPhoto] = useState(initialPhoto || null); // { ref, label, data, mimeType }
+  const [turns, setTurns] = useState([]); // { q, photo, answer, citations, trace, error, ms }
+  const [busy, setBusy] = useState(false);
+  const [picking, setPicking] = useState(false);
+  const [preview, setPreview] = useState(null);
+  const endRef = useRef(null);
+  const isOwner = currentUser?.role === "owner";
+
+  useEffect(() => {
+    if (initialPhoto) { setPhoto(initialPhoto); setQuestion((q) => q || ASK_EXAMPLES[3].q); }
+  }, [initialPhoto]);
+  useEffect(() => { endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" }); }, [turns.length, busy]);
+
+  const ask = async (qText, photoOverride) => {
+    const q = (qText ?? question).trim();
+    if (!q || busy) return;
+    const history = turns.filter((t) => t.answer).slice(-4).map((t) => ({ q: t.q, a: t.answer }));
+    const turn = { id: uid(), q, photo: photoOverride !== undefined ? photoOverride : photo };
+    setTurns((ts) => [...ts, turn]);
+    setQuestion("");
+    setPhoto(null);
+    setBusy(true);
+    try {
+      const r = await askAgent({ question: q, photoRef: turn.photo?.ref, history });
+      setTurns((ts) => ts.map((t) => (t.id === turn.id ? { ...t, answer: r.answer, citations: r.citations || [], trace: r.trace || [], ms: r.ms } : t)));
+    } catch (e) {
+      setTurns((ts) => ts.map((t) => (t.id === turn.id ? { ...t, error: e.message || "Something went wrong." } : t)));
+    }
+    setBusy(false);
+  };
+
+  const retry = (t) => { setTurns((ts) => ts.filter((x) => x.id !== t.id)); ask(t.q, t.photo || null); };
+
+  const openSource = async (c) => {
+    if (c.kind === "photo" && c.ref) {
+      const img = await loadPhotoForRef(c.ref, { gallery, expenses });
+      if (img) setPreview({ name: c.label, ...img });
+    }
+  };
+
+  const examples = ASK_EXAMPLES.filter((e) => canSeeTab(e.tab));
+
+  return (
+    <div>
+      <SectionHeader icon={Sparkles} title="Ask AI" subtitle="Answers come from your project's own data — every fact links to the entry, expense or photo it came from" />
+
+      {turns.length === 0 && (
+        <div style={{ background: C.card, border: `1px solid ${C.line}` }} className="rounded-lg p-4 mb-4">
+          <div style={{ color: C.concrete }} className="text-xs uppercase font-semibold tracking-wide mb-2">Try asking</div>
+          <div className="flex flex-wrap gap-2">
+            {examples.map((e) => (
+              <button key={e.q} type="button"
+                onClick={() => (e.photo ? (setQuestion(e.q), setPicking(true)) : ask(e.q))}
+                style={{ background: "#fff", border: `1px solid ${C.line}`, color: C.ink }}
+                className="rounded-full px-3 py-1.5 text-xs font-semibold hover:opacity-80">
+                {e.photo && <Camera size={12} className="inline mr-1 -mt-0.5" />}{e.q}
+              </button>
+            ))}
+          </div>
+          <p style={{ color: C.concrete }} className="text-xs mt-3">
+            The AI can only read your data, never change it, and it sees only what your role can see in the app. Phone numbers, emails, loan account details and document files are never sent to it.
+          </p>
+        </div>
+      )}
+
+      <div className="space-y-4 mb-4">
+        {turns.map((t) => (
+          <div key={t.id}>
+            <div className="flex justify-end mb-2">
+              <div style={{ background: C.navy, color: "#fff" }} className="rounded-lg rounded-br-sm px-3 py-2 text-sm max-w-[85%]">
+                {t.photo?.data && <img src={`data:${t.photo.mimeType || "image/jpeg"};base64,${t.photo.data}`} alt="" className="rounded mb-1.5 object-cover" style={{ height: 90 }} />}
+                {t.q}
+              </div>
+            </div>
+            <div style={{ background: C.card, border: `1px solid ${t.error ? C.red : C.line}` }} className="rounded-lg p-4">
+              {!t.answer && !t.error && (
+                <div style={{ color: C.concrete }} className="text-sm flex items-center gap-2"><Loader2 size={15} className="animate-spin" /> Looking through your project data…</div>
+              )}
+              {t.error && (
+                <div className="text-sm flex items-center gap-3 flex-wrap" style={{ color: C.red }}>
+                  {t.error}
+                  {!busy && <Btn small tone="ghost" onClick={() => retry(t)}><RotateCcw size={12} /> Try again</Btn>}
+                </div>
+              )}
+              {t.answer && (
+                <>
+                  <AgentAnswer text={t.answer} citations={t.citations} onOpenSource={openSource} />
+                  {t.citations.length > 0 && (
+                    <div className="mt-3 pt-2" style={{ borderTop: `1px solid ${C.line}` }}>
+                      <div style={{ color: C.concrete }} className="text-[11px] uppercase font-semibold tracking-wide mb-1">Sources</div>
+                      <ol className="text-xs space-y-0.5" style={{ color: C.ink }}>
+                        {t.citations.map((c, i) => (
+                          <li key={c.id} className="flex items-start gap-1.5">
+                            <span style={{ background: C.navy, color: "#fff", fontFamily: "'IBM Plex Mono', monospace" }} className="rounded px-1 text-[10px] font-semibold leading-4 mt-px">{i + 1}</span>
+                            {c.kind === "photo" ? (
+                              <button type="button" onClick={() => openSource(c)} style={{ color: C.navy }} className="underline text-left">{c.label}</button>
+                            ) : (
+                              <span>{c.label}</span>
+                            )}
+                          </li>
+                        ))}
+                      </ol>
+                    </div>
+                  )}
+                  {t.trace?.length > 0 && (
+                    <details className="mt-2 text-xs" style={{ color: C.concrete }}>
+                      <summary className="cursor-pointer select-none">What the AI looked at ({t.trace.length} step{t.trace.length === 1 ? "" : "s"}{t.ms ? ` · ${(t.ms / 1000).toFixed(1)}s` : ""})</summary>
+                      <ol className="mt-1 space-y-1 list-decimal pl-5">
+                        {t.trace.map((s, i) => (
+                          <li key={i}>
+                            <b style={{ color: C.ink }}>{AGENT_TOOL_LABELS[s.tool] || s.tool}</b>
+                            {s.attached_by ? " (the photo you attached)" : ""}
+                            {s.args && Object.keys(s.args).length > 0 && <span style={{ fontFamily: "'IBM Plex Mono', monospace" }}> {JSON.stringify(s.args)}</span>}
+                            {s.error ? <span style={{ color: C.red }}> — {s.error}</span> : s.rows && Object.keys(s.rows).length ? <span> — {Object.entries(s.rows).map(([k, v]) => `${v} ${k.replace(/_/g, " ")}`).join(", ")}</span> : null}
+                            <span> · {s.ms} ms</span>
+                          </li>
+                        ))}
+                      </ol>
+                    </details>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        ))}
+        <div ref={endRef} />
+      </div>
+
+      <div style={{ background: C.card, border: `1px solid ${C.line}` }} className="rounded-lg p-3 sticky bottom-3">
+        {photo && (
+          <div className="flex items-center gap-2 mb-2 text-xs" style={{ color: C.ink }}>
+            {photo.data && <img src={`data:${photo.mimeType || "image/jpeg"};base64,${photo.data}`} alt="" className="rounded object-cover" style={{ width: 44, height: 44 }} />}
+            <span className="font-semibold">{photo.label}</span>
+            <button type="button" onClick={() => setPhoto(null)} style={{ color: C.concrete }} title="Remove photo"><X size={14} /></button>
+          </div>
+        )}
+        <div className="flex items-end gap-2">
+          <button type="button" onClick={() => setPicking(true)} title="Ask about a photo" style={{ color: C.navy, border: `1.5px solid ${C.line}` }} className="rounded-md p-2 shrink-0">
+            <Camera size={18} />
+          </button>
+          <textarea
+            value={question}
+            onChange={(e) => setQuestion(e.target.value)}
+            onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); ask(); } }}
+            placeholder={photo ? "What do you want to know about this photo?" : "Ask about progress, spending, issues or photos…"}
+            rows={1}
+            style={{ ...inputStyle, minHeight: 40, maxHeight: 140, resize: "vertical" }}
+          />
+          <Btn onClick={() => ask()} disabled={busy || !question.trim()}>
+            {busy ? <Loader2 size={15} className="animate-spin" /> : <ArrowUp size={15} />} Ask
+          </Btn>
+        </div>
+        {turns.length > 0 && !busy && (
+          <button type="button" onClick={() => setTurns([])} style={{ color: C.concrete }} className="text-xs underline mt-2">New conversation</button>
+        )}
+      </div>
+
+      {isOwner && <AgentAdminPanel />}
+
+      {picking && (
+        <AskPhotoPicker
+          progress={progress} gallery={gallery}
+          onPick={(p) => { setPhoto(p); setPicking(false); if (!question.trim()) setQuestion(ASK_EXAMPLES[3].q); }}
+          onClose={() => setPicking(false)}
+        />
+      )}
+      {preview && <FilePreview file={preview} onClose={() => setPreview(null)} />}
+    </div>
+  );
+}
+
+// Choose a daily-log or gallery photo to ask about.
+function AskPhotoPicker({ progress, gallery, onPick, onClose }) {
+  const entries = useMemo(
+    () => [...progress].filter((e) => e.photoSlots?.length || e.extraCount).sort((a, b) => (b.date || "").localeCompare(a.date || "")).slice(0, 15),
+    [progress]
+  );
+  const [photos, setPhotos] = useState({}); // entryId -> stored photos
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      for (const e of entries) {
+        const p = await loadKey(progressPhotoKey(e.id), null);
+        if (!alive) return;
+        setPhotos((x) => ({ ...x, [e.id]: p || {} }));
+      }
+    })();
+    return () => { alive = false; };
+  }, [entries]);
+  const Thumb = ({ data, label, onClick }) => (
+    <button type="button" onClick={onClick} className="relative rounded overflow-hidden" style={{ width: 92, height: 92, background: C.paperDark }}>
+      {data ? <img src={`data:image/jpeg;base64,${data}`} alt={label} className="w-full h-full object-cover" /> : <Loader2 size={14} className="animate-spin m-auto" />}
+      <span style={{ background: "rgba(0,0,0,0.6)", color: "#fff" }} className="absolute bottom-0.5 left-0.5 text-[9px] px-1 rounded">{label}</span>
+    </button>
+  );
+  return (
+    <Modal title="Ask about a photo" onClose={onClose} size="large">
+      {entries.length === 0 && gallery.length === 0 && <p style={{ color: C.concrete }} className="text-sm">No photos yet. Add some in the daily log or Gallery.</p>}
+      <div className="space-y-3">
+        {entries.map((e) => {
+          const p = photos[e.id];
+          const items = [
+            ...(e.photoSlots || []).map((s) => ({ key: s, data: p?.[s], label: s === "start" ? "Start" : "End" })),
+            ...Array.from({ length: e.extraCount || 0 }, (_, i) => ({ key: `extra-${i}`, data: p?.extra?.[i], label: `+${i + 1}` })),
+          ];
+          return (
+            <div key={e.id}>
+              <div style={{ color: C.ink }} className="text-xs font-semibold mb-1">{fmtDay(e.date)} · {e.stage}</div>
+              <div className="flex gap-1.5 flex-wrap">
+                {items.map((it) => (
+                  <Thumb key={it.key} data={it.data} label={it.label}
+                    onClick={() => it.data && onPick({ ref: `progress:${e.id}:${it.key}`, label: `${fmtDay(e.date)} · ${e.stage} (${it.label})`, data: it.data, mimeType: "image/jpeg" })} />
+                ))}
+              </div>
+            </div>
+          );
+        })}
+        {gallery.length > 0 && (
+          <div>
+            <div style={{ color: C.ink }} className="text-xs font-semibold mb-1">Gallery</div>
+            <div className="flex gap-1.5 flex-wrap">
+              {gallery.slice(0, 24).map((g) => (
+                <Thumb key={g.id} data={g.b64} label={fmtDay(g.date, { day: "numeric", month: "short" })}
+                  onClick={() => onPick({ ref: `gallery:${g.id}`, label: `Gallery photo · ${fmtDay(g.date)}`, data: g.b64, mimeType: "image/jpeg" })} />
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+// Owner-only: prove the AI's database user is read-only, and see exactly
+// what each tool returns (no AI involved).
+function AgentAdminPanel() {
+  const [open, setOpen] = useState(false);
+  const [tool, setTool] = useState("get_project_overview");
+  const [args, setArgs] = useState("{}");
+  const [out, setOut] = useState(null);
+  const [running, setRunning] = useState(false);
+  const run = async (name, a) => {
+    setRunning(true);
+    setOut(null);
+    try {
+      const parsed = a ? JSON.parse(a || "{}") : {};
+      setOut(await debugAgentTool(name, parsed));
+    } catch (e) {
+      setOut({ error: e.message });
+    }
+    setRunning(false);
+  };
+  return (
+    <details open={open} onToggle={(e) => setOpen(e.target.open)} className="mt-6 text-xs" style={{ color: C.concrete }}>
+      <summary className="cursor-pointer select-none font-semibold">Owner tools: check what the AI can see</summary>
+      <div style={{ background: C.card, border: `1px solid ${C.line}` }} className="rounded-lg p-3 mt-2 space-y-3">
+        <div className="flex items-center gap-2 flex-wrap">
+          <Btn small onClick={() => run("safety_check")} disabled={running}><ShieldCheck size={13} /> Run safety check</Btn>
+          <span>Connects as the AI's database user, tries to write, and confirms it's refused.</span>
+        </div>
+        <div className="flex items-center gap-2 flex-wrap">
+          <select value={tool} onChange={(e) => setTool(e.target.value)} style={{ ...inputStyle, width: "auto", padding: "4px 8px", fontSize: 12 }}>
+            {Object.keys(AGENT_TOOL_LABELS).map((k) => <option key={k} value={k}>{k}</option>)}
+          </select>
+          <input value={args} onChange={(e) => setArgs(e.target.value)} placeholder='{"limit": 5}' style={{ ...inputStyle, width: 260, padding: "4px 8px", fontSize: 12, fontFamily: "'IBM Plex Mono', monospace" }} />
+          <Btn small tone="ghost" onClick={() => run(tool, args)} disabled={running}>{running ? <Loader2 size={12} className="animate-spin" /> : null} Run tool</Btn>
+        </div>
+        {out && (
+          <>
+            {"ok" in out && out.write && (
+              <p className="text-sm font-semibold" style={{ color: out.ok ? C.green : C.red }}>
+                {out.ok ? "✓ Read-only: the database refused the write and the AI user has no write permissions." : "✗ Problem: check supabase/agent_readonly.sql was run and AGENT_DATABASE_URL uses ledger_agent."}
+              </p>
+            )}
+            <pre style={{ background: "#fff", border: `1px solid ${C.line}`, color: C.ink, maxHeight: 320 }} className="rounded p-2 overflow-auto whitespace-pre-wrap text-[11px]">{JSON.stringify(out, null, 2)}</pre>
+          </>
+        )}
+      </div>
+    </details>
+  );
+}
+
+/* ---------------------------------------------------------------------- */
 /*  App shell                                                               */
 /* ---------------------------------------------------------------------- */
 const TABS = [
@@ -4667,6 +5085,7 @@ const TABS = [
   { key: "products", label: "Products", icon: Package },
   { key: "documents", label: "Documents", icon: FileText },
   { key: "issues", label: "Issues", icon: AlertTriangle },
+  { key: "assistant", label: "Ask AI", icon: Sparkles },
 ];
 const OWNER_TABS = [
   { key: "team", label: "Team", icon: UserCog },
@@ -4701,6 +5120,13 @@ function InstallAppButton() {
 
 export default function App({ currentUser, onSignOut, onSwitchProject }) {
   const [tab, setTab] = useState("dashboard");
+  // "Ask AI about this photo" buttons elsewhere in the app jump here.
+  const [askPhoto, setAskPhoto] = useState(null);
+  useEffect(() => {
+    const onAsk = (e) => { setAskPhoto({ ...e.detail }); setTab("assistant"); window.scrollTo({ top: 0 }); };
+    window.addEventListener("ledger:ask-photo", onAsk);
+    return () => window.removeEventListener("ledger:ask-photo", onAsk);
+  }, []);
   const [loaded, setLoaded] = useState(false);
 
   const [meta, setMeta] = useState({ projectName: "Construction AI Ledger", budgetAllocated: "", planText: "", completedStages: [] });
@@ -4874,6 +5300,15 @@ export default function App({ currentUser, onSignOut, onSwitchProject }) {
         {tab === "products" && canSee("products") && <ProductsTab products={products} setProducts={setProducts} />}
         {tab === "documents" && canSee("documents") && <DocumentsTab documents={documents} setDocuments={setDocuments} currentUser={currentUser} />}
         {tab === "issues" && <IssuesTab issues={issues} setIssues={setIssues} />}
+        {/* Kept mounted (just hidden) so the conversation survives switching tabs. */}
+        {canSee("assistant") && (
+          <div style={{ display: tab === "assistant" ? "block" : "none" }}>
+            <AskTab
+              currentUser={currentUser} progress={progress} gallery={gallery}
+              expenses={canSee("budget") ? expenses : []} canSeeTab={canSee} initialPhoto={askPhoto}
+            />
+          </div>
+        )}
         {tab === "team" && currentUser?.role === "owner" && <TeamTab currentUserEmail={currentUser.email} />}
         {tab === "audit" && currentUser?.role === "owner" && <AuditLogTab />}
       </main>
